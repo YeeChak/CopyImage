@@ -9,6 +9,8 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider.getUriForFile
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -19,6 +21,7 @@ import kotlinx.coroutines.withContext
 object ClipboardUtil {
   private const val TAG = "ClipboardUtil"
   private const val COPY_BUFFER_SIZE = 256 * 1024
+  private val cacheMaxAgeMillis = TimeUnit.DAYS.toMillis(1)
   private val cacheMutex = Mutex()
 
   /**
@@ -67,41 +70,50 @@ object ClipboardUtil {
 
   private suspend fun cacheImageUriLocked(context: Context, sourceUri: Uri): Uri? =
     withContext(Dispatchers.IO) {
+      var incompleteFile: File? = null
       try {
         val sharedDir = File(context.cacheDir, "shared")
         sharedDir.mkdirs()
-        sharedDir.listFiles()?.forEach { it.delete() }
-        val receivedImageFile = File(sharedDir, "received_image")
+        val basename = "received_image_${UUID.randomUUID()}"
+        val receivedImageFile = File(sharedDir, "$basename.tmp")
+        incompleteFile = receivedImageFile
         val bytesCopied =
           context.contentResolver.openInputStream(sourceUri)?.use { inputStream ->
-            java.io.FileOutputStream(receivedImageFile).use { outputStream ->
+            receivedImageFile.outputStream().use { outputStream ->
               inputStream.copyTo(outputStream, COPY_BUFFER_SIZE)
             }
           }
+        if (bytesCopied == null || bytesCopied == 0L) return@withContext null
+
         val extension =
-          if (bytesCopied == null || bytesCopied == 0L) null
-          else imageExtension(context.contentResolver.getType(sourceUri), receivedImageFile)
-        val typedImageFile = extension?.let {
-          File(receivedImageFile.parentFile, "received_image.$it")
+          imageExtension(context.contentResolver.getType(sourceUri), receivedImageFile)
+            ?: return@withContext null
+        val typedImageFile = File(sharedDir, "$basename.$extension")
+        if (!receivedImageFile.renameTo(typedImageFile)) return@withContext null
+        incompleteFile = typedImageFile
+
+        val cacheFileUri =
+          getUriForFile(
+            context,
+            context.getString(R.string.file_provider_authority),
+            typedImageFile,
+          )
+
+        // The activity and clipboard consumers can open previously returned URIs later.
+        val cutoff = System.currentTimeMillis() - cacheMaxAgeMillis
+        sharedDir.listFiles()?.forEach { file ->
+          if (file != typedImageFile && file.lastModified() in 1 until cutoff) file.delete()
         }
-        val renamed = typedImageFile == null || receivedImageFile.renameTo(typedImageFile)
-        if (bytesCopied == null || bytesCopied == 0L || !renamed || typedImageFile == null) {
-          null
-        } else {
-          val cacheFileUri =
-            getUriForFile(
-              context,
-              context.getString(R.string.file_provider_authority),
-              typedImageFile,
-            )
-          Log.d(TAG, "缓存文件: $cacheFileUri")
-          cacheFileUri
-        }
+        Log.d(TAG, "缓存文件: $cacheFileUri")
+        incompleteFile = null
+        cacheFileUri
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "缓存图片失败: ${e.message}", e)
         null
+      } finally {
+        incompleteFile?.delete()
       }
     }
 
