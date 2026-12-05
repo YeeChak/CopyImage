@@ -94,6 +94,8 @@ class CopyTileService : TileService() {
             Intent.FLAG_ACTIVITY_CLEAR_TOP or
             Intent.FLAG_ACTIVITY_NO_ANIMATION
         )
+        // PendingIntent identity ignores extras, so use the cached URI as the identifier.
+        identifier = cachedUri?.toString() ?: errorToastRes.toString()
         putExtra(CopyLatestActivity.EXTRA_CACHED_URI, cachedUri)
         putExtra(CopyLatestActivity.EXTRA_ERROR_TOAST_RES, errorToastRes)
       }
